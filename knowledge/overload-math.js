@@ -45,7 +45,7 @@ const LINE_CHANCE_LABELS = ['100%', '50%', '30%'];
 const LINE_CHANCE_CSS    = ['lc-100', 'lc-50', 'lc-30'];
 
 // Base % chance for each stat to appear on a line (sums to 100)
-// When a stat is already on the piece, the pool renormalizes across remaining stats
+// For Change Effects, locked effects and types already drawn are removed from the pool
 const STAT_BASE_CHANCE = {
   'ATK': 10, 'Ele Dmg': 10, 'Max Ammo': 12,
   'Charge Spd': 12, 'Charge Dmg': 12, 'Crit Rate': 12,
@@ -61,10 +61,12 @@ const STAT_BASE_CHANCE = {
  * Probability of hitting targetTier or above on a single Reset Attributes roll.
  * Formula: sum of TIER_PROB[targetTier..15] / 100
  */
-function probHitTargetTier(targetTier) {
-  let p = 0;
-  for (let t = targetTier; t <= 15; t++) p += TIER_PROB[t];
-  return p / 100;
+function probHitTargetTier(targetTier, previousTier) {
+  const target = Number(targetTier);
+  if (!Number.isInteger(target) || target < 1 || target > 15) return 0;
+  const excluded = TIER_PROB[previousTier] || 0;
+  const weight = TIER_PROB.slice(target).reduce((a, b) => a + b, 0);
+  return (weight - (previousTier >= target ? excluded : 0)) / (100 - excluded);
 }
 
 /*
@@ -73,14 +75,14 @@ function probHitTargetTier(targetTier) {
  * whose threshold is <= the rolled value.
  */
 function getTier(stat, val) {
-  const thresholds = TIER_TABLE[stat];
+  const thresholds = TIER_TABLE[normStat(stat)];
   if (!thresholds) return null;
   const v = parseFloat(val);
-  if (isNaN(v)) return null;
+  if (!Number.isFinite(v) || v < thresholds[0] - 0.005 || v > thresholds[14] + 0.005) return null;
   for (let i = 14; i >= 0; i--) {
     if (v >= thresholds[i] - 0.005) return i + 1; // tier is 1-indexed
   }
-  return 1;
+  return null;
 }
 
 /*
@@ -104,8 +106,9 @@ function tierBadgeInfo(tier) {
 function remainingStatPool(usedStats) {
   let total = 0;
   const pool = {};
-  ALL_LINES.forEach(s => {
-    if (!usedStats.has(s)) {
+  const excluded = new Set([...usedStats].map(normStat));
+  Object.keys(STAT_BASE_CHANCE).forEach(s => {
+    if (!excluded.has(s)) {
       pool[s] = STAT_BASE_CHANCE[s];
       total  += STAT_BASE_CHANCE[s];
     }
@@ -183,7 +186,7 @@ function estResetAttributesRocks(goodUnlockedCount, startLockedCount, targetTier
  * Weighted average of tier values from targetTier..15, weighted by TIER_PROB.
  */
 function expectedValAtTarget(stat, targetTier) {
-  const thresholds = TIER_TABLE[stat];
+  const thresholds = TIER_TABLE[normStat(stat)];
   if (!thresholds) return 0;
   let weightedSum = 0, totalProb = 0;
   for (let t = targetTier; t <= 15; t++) {
@@ -198,7 +201,7 @@ function expectedValAtTarget(stat, targetTier) {
  * This is what you expect from a fresh Change Effects roll — any tier can appear.
  */
 function expectedValAnyTier(stat) {
-  const thresholds = TIER_TABLE[stat];
+  const thresholds = TIER_TABLE[normStat(stat)];
   if (!thresholds) return 0;
   let weightedSum = 0, totalProb = 0;
   for (let t = 1; t <= 15; t++) {
@@ -327,13 +330,15 @@ const STAT_ALIASES_REV = {
 };
 function normStat(s) {
   // Normalize to the short form used in ALL_LINES
-  return STAT_ALIASES[s] || s;
+  if (typeof s !== 'string') return s;
+  const name = s.trim();
+  return Object.hasOwn(STAT_ALIASES, name) ? STAT_ALIASES[name] : name;
 }
 
 function classifyLine(stat, nikke) {
   if (!stat) return null;
-  if (ALWAYS_TRASH.has(stat)) return 'trash';
   const normalized = normStat(stat);
+  if (ALWAYS_TRASH.has(normalized)) return 'trash';
   const p = nikke.priorities.find(p => normStat(p.line) === normalized);
   if (!p) return 'unset';
   return p.tier.toLowerCase(); // 'essential', 'ideal', 'passable'
@@ -352,6 +357,7 @@ function isAtTarget(stat, val, nikke) {
 }
 
 function isAboveMinVal(stat, val) {
+  stat = normStat(stat);
   if (!(stat in MIN_VAL)) return true;
   const v = parseFloat(val);
   if (isNaN(v)) return false;
@@ -374,544 +380,199 @@ function statsOrLabel(names) {
 
 
 // ============================================================
-//  VERDICT ENGINE
+//  VERDICT ENGINE (whole-build targets; fixed-policy odds)
 //  Produces a recommendation object for a single gear slot.
 // ============================================================
 
+// September repeat rule: only the same type AND same value in the same
+// unlocked slot is excluded. The type can return; locked types cannot repeat.
+// Model slot appearances as independent and populated types as draws without
+// replacement. All cost estimates assume rejecting the entire failed offer.
+function olOfferOdds(lines, locks, action, required, bonuses) {
+  const initial = action === 'initial';
+  const reset = action === 'reset';
+  const names = Object.keys(STAT_BASE_CHANCE);
+  const used = new Set(locks.map(i => lines[i].stat));
+  const weightAt = (i, stat, tier) => initial
+    ? Number(tier <= 11)
+    : probHitTargetTier(tier, lines[i]?.stat === stat ? lines[i].exactTier : undefined);
+
+  function walk(i, improved) {
+    if (i === 3) return Number(improved);
+    const need = required.find(g => g.slot === i);
+    function withStat(stat) {
+      if (need && need.stat !== stat) return 0;
+      const floor = need?.minTier || 1;
+      const goal = !improved && bonuses.find(g => g.stat === stat && (g.slot == null || g.slot === i));
+      const ok = weightAt(i, stat, floor);
+      if (ok <= 0) return 0;
+      if (!goal) return ok * walk(i + 1, improved);
+      const hit = weightAt(i, stat, Math.max(floor, goal.minTier));
+      return hit * walk(i + 1, true) + Math.max(0, ok - hit) * walk(i + 1, false);
+    }
+    if (locks.includes(i)) return walk(i + 1, improved);
+    if (reset) return lines[i].stat ? withStat(lines[i].stat) : need ? 0 : walk(i + 1, improved);
+    const pool = names.filter(s => !used.has(s));
+    const total = pool.reduce((sum, s) => sum + STAT_BASE_CHANCE[s], 0);
+    const appear = LINE_APPEAR[i];
+    let probability = !need && appear < 1 ? (1 - appear) * walk(i + 1, improved) : 0;
+    for (const stat of pool) {
+      if (need && stat !== need.stat) continue;
+      used.add(stat);
+      probability += appear * STAT_BASE_CHANCE[stat] / total * withStat(stat);
+      used.delete(stat);
+    }
+    return probability;
+  }
+  return Math.max(0, Math.min(1, walk(0, false)));
+}
+
 function getVerdict(nikke, slot) {
-  const lines = nikke.gear[slot].lines;
-
-  // If all lines are empty but the Nikke has priorities, recommend starting
-  if (lines.every(l => !l.stat)) {
-    if (!nikke.priorities || !nikke.priorities.length) return null;
-    const goodPrios = nikke.priorities.filter(p => p.tier === 'Essential' || p.tier === 'Ideal');
-    if (!goodPrios.length) return null;
-    const goodStatNames = goodPrios.map(p => p.line).join('/');
-    const pool = remainingStatPool(new Set());
-    const gf   = goodStatFraction(pool, nikke);
-    const fl   = [{ appear: 1.0 }, { appear: 0.5 }, { appear: 0.3 }];
-    const pGood = pAtLeastOneGood(fl, gf);
-    const fishRocks = estChangeEffectsRocks(fl, gf, 0);
-    // Calculate expected gain per priority stat (same logic as changeEffectsGain but no loss)
-    const gainParts = goodPrios.map(p => {
-      const ev = expectedValAnyTier(p.line);
-      return `${p.line} +${ev.toFixed(2)}%`;
-    });
-    // Compute DPS-weighted gain (best single stat you could land, weighted)
-    const emptyDpsGain = goodPrios.reduce((best, p) => {
-      if (p.line === 'Ele Dmg' && !state.elementalBoss) return best;
-      const ev = expectedValAnyTier(p.line);
-      const w = getStatDmgWeight(p.line, nikke.name, nikke) || 0.01;
-      return Math.max(best, ev * w);
-    }, 0);
-    return {
-      label: `Ready to roll — ~${fishRocks} rocks for ${goodStatNames}`,
-      action: 'Start rolling',
-      simpleSteps: [
-        'Roll effects on this piece with Overload',
-        `Change Effects any line until an ${statsOrLabel(goodPrios.map(p => p.line))} line appears`,
-      ],
-      steps: [
-        `Use Overload to start rolling effects on this gear`,
-        `${(pGood * 100).toFixed(0)}% chance per roll to hit ${goodStatNames} (1 rock/roll)`,
-        `Expected gains: ${gainParts.join(', ')}`,
-        `Expected ~${fishRocks} rocks to land your first good line`,
-      ],
-      cls: 'v-ok',
-      rocks: fishRocks,
-      gain: gainParts.join(', '),
-      dpsGain: emptyDpsGain,
-    };
-  }
-
-  // Annotate each line with derived info
-  const ann = lines.map((l, i) => {
-    const cls       = l.stat ? classifyLine(l.stat, nikke) : null;
-    const tier      = l.stat && l.val ? getTier(l.stat, l.val) : null;
-    const targetTier = l.stat ? getTargetTier(l.stat, nikke) : 11;
-    const atTarget  = l.stat && l.val ? isAtTarget(l.stat, l.val, nikke) : false;
-    const good      = isGoodLine(cls);
-    return { ...l, idx: i, cls, tier, targetTier, atTarget, isGood: good, isSac: !good, appear: LINE_APPEAR[i] };
+  const source = nikke?.gear?.[slot]?.lines;
+  if (!Array.isArray(source) || !nikke.priorities?.length) return null;
+  const readLines = raw => Array.from({length: 3}, (_, i) => {
+    const l = raw?.[i] || {};
+    const stat = normStat(l.stat);
+    const tier = getTier(stat, l.val);
+    const exactTier = tier && Math.abs(parseFloat(l.val) - TIER_TABLE[stat][tier - 1]) < 0.005 ? tier : null;
+    return {stat, tier, exactTier, idx:i, locked:Boolean(stat && l.locked)};
   });
-
-  const lockedCount   = ann.filter(l => l.locked && l.stat).length;
-  const goodLines     = ann.filter(l => l.isGood);
-  const goodBelowTgt  = goodLines.filter(l => l.stat && l.val && !l.atTarget);
-  const usedStats     = new Set(ann.filter(l => l.stat).map(l => l.stat));
-
-  // Helper: good stat fraction for a pool that excludes usedStats + alsoExclude
-  function goodFrac(alsoExclude = []) {
-    const pool = remainingStatPool(new Set([...usedStats, ...alsoExclude]));
-    return goodStatFraction(pool, nikke);
+  const lines = readLines(source);
+  const fresh = lines.every(l => !l.stat);
+  const keep = message => ({
+    label:'Keep', action:'Keep', cls:'v-keep', rocks:0,
+    gain:'', dpsGain:0, simpleSteps:[message], steps:[message],
+  });
+  const priorities = new Map();
+  const prioritiesRank = {essential:2, ideal:1};
+  for (const p of nikke.priorities) {
+    const stat = normStat(p.line);
+    const kind = String(p.tier).toLowerCase();
+    if (!Object.hasOwn(STAT_BASE_CHANCE, stat) || !prioritiesRank[kind]) continue;
+    if (stat === 'Ele Dmg' && typeof state !== 'undefined' && state.elementalBoss === false) continue;
+    const rank = prioritiesRank[kind];
+    const count = Math.max(1, Math.min(4, parseInt(p.count, 10) || 1));
+    const tier = Math.max(1, Math.min(15, parseInt(p.targetTier, 10) || 11));
+    const old = priorities.get(stat);
+    priorities.set(stat, {stat, count:Math.max(count, old?.count || 0),
+      minTier:Math.max(tier, old?.minTier || 0), rank:Math.max(rank, old?.rank || 0)});
   }
-
-  // Helper: list of good stat names for display
-  const goodPrioNames = nikke.priorities
-    .filter(p => p.tier === 'Essential' || p.tier === 'Ideal')
-    .map(p => p.line);
-  const goodStatNames = goodPrioNames.join('/') || 'good stats';
-
-  const lineName = l => `Line ${l.idx + 1} (${LINE_CHANCE_LABELS[l.idx]}) — ${l.stat}`;
-
-  // ── CASE 1: 2+ good lines already at target ──────────────
-  const allGoodAtTarget = goodLines.length >= 2 && goodBelowTgt.length === 0 && !goodLines.some(l => l.stat && !l.val);
-  if (allGoodAtTarget) {
-    const steps = [];
-    if (goodLines.length === 3) {
-      steps.push('This gear is ideal — all 3 lines are at target. No changes needed.');
-      return { label: `Complete — all 3 good lines at target`, action: 'Done · all 3 lines ideal', steps, cls: 'v-keep', rocks: 0 };
-    } else {
-      goodLines.filter(l => !l.locked).sort((a, b) => b.idx - a.idx)
-        .forEach(l => steps.push(`Lock ${lineName(l)}`));
-      const sacUnlocked = ann.filter(l => l.isSac && l.stat && !l.locked);
-      const emptyUnlocked = ann.filter(l => !l.stat && !l.locked);
-      const fishableLines = [...sacUnlocked, ...emptyUnlocked];
-      const postLocked = lockedCount + goodLines.filter(l => !l.locked).length;
-      const gfThird = goodFrac(goodLines.filter(l => !l.locked).map(l => l.stat));
-      // Only worth fishing for a 3rd good line if a 3rd good stat can actually appear.
-      // (e.g. a Nikke whose only good priorities are both already landed → nothing to fish for)
-      if (fishableLines.length && gfThird > 0) {
-        const gf = gfThird;
-        const fl = fishableLines.map(l => ({ appear: l.appear }));
-        const fr = estChangeEffectsRocks(fl, gf, postLocked);
-        const poolCE = remainingStatPool(new Set([...usedStats, ...goodLines.filter(l => !l.locked).map(l => l.stat)]));
-        const ceGain = changeEffectsGain(nikke, poolCE, lines, sacUnlocked);
-        let ceGainLabel = '';
-        if (ceGain.net > 0 || ceGain.netDps > 0) {
-          const perStat = (ceGain.gains || [])
-            .filter(g => g.gain > 0)
-            .map(g => `${g.stat} +${g.gain.toFixed(2)}%`);
-          ceGainLabel = perStat.length ? perStat.join(' or ') : `net +${ceGain.net.toFixed(2)}%`;
-        } else if (ceGain.gain > 0) {
-          ceGainLabel = `${ceGain.stat} +${ceGain.gain.toFixed(2)}%`;
-        }
-        const fishLineLabels = fishableLines.map(l => `Line ${l.idx + 1}`).join(', ');
-        steps.push(`Change Effects on ${fishLineLabels} — ${rocksPerRoll(postLocked)} rocks/roll`);
-        steps.push(`P(${goodStatNames}) per line: ${(gf * 100).toFixed(1)}%`);
-        steps.push(`Expected ~${fr} rocks for a 3rd good line`);
-        const ceGainDps = ceGain.netDps > 0 ? ceGain.netDps : (ceGain.net > 0 ? ceGain.net : 0);
-        return {
-          label: `${goodLines.length} good lines at target — roll for 3rd`,
-          action: 'Lock 2 + roll for 3rd',
-          simpleSteps: [
-            (() => {
-              const toLock = goodLines.filter(l => !l.locked);
-              return toLock.length
-                ? `Lock ${toLock.map(l => `${l.stat} (Line ${l.idx + 1})`).join(' & ')}`
-                : 'Keep both good lines locked';
-            })(),
-            `Change Effects the remaining line${fishableLines.length > 1 ? 's' : ''} until a 3rd ${statsOrLabel(goodPrioNames)} line rolls`,
-          ],
-          steps, cls: 'v-ok', rocks: fr, gain: ceGainLabel, dpsGain: ceGainDps,
-        };
-      }
-      // ── No 3rd ideal stat available, but check if we can upgrade trash/unset → passable ──
-      // If any fishable line is trash/unset (not passable) and the Nikke has passable priorities
-      // that aren't already on the piece, suggest locking good lines and rerolling for a passable.
-      const trashOrUnsetLines = fishableLines.filter(l => l.cls === 'trash' || l.cls === 'unset' || l.cls === null);
-      if (trashOrUnsetLines.length > 0) {
-        const poolPass = remainingStatPool(new Set([...usedStats]));
-        const passFrac = passableStatFraction(poolPass, nikke);
-        if (passFrac > 0) {
-          const fl = trashOrUnsetLines.map(l => ({ appear: l.appear }));
-          const passRocks = estChangeEffectsRocks(fl, passFrac, postLocked);
-          const passablePrioNames = nikke.priorities
-            .filter(p => p.tier === 'Passable')
-            .map(p => p.line)
-            .filter(ln => !usedStats.has(ln) && !usedStats.has(normStat(ln)));
-          const passStatLabel = statsOrLabel(passablePrioNames);
-
-          // Calculate gain: expected value of landing a passable stat (weighted avg across passable pool)
-          let totalPassWeight = 0, weightedPassGain = 0;
-          const passGains = [];
-          passablePrioNames.forEach(ln => {
-            const w = poolPass[ln] || poolPass[normStat(ln)] || 0;
-            if (w <= 0) return;
-            const ev = expectedValAnyTier(ln);
-            if (ln === 'Ele Dmg' && !state.elementalBoss) return;
-            const dmgW = getStatDmgWeight(ln, nikke.name, nikke) || 0.01;
-            passGains.push({ stat: ln, gain: ev, weight: w, dmgW });
-            totalPassWeight += w;
-            weightedPassGain += ev * w * dmgW;
-          });
-          const grossGain = totalPassWeight > 0
-            ? passGains.reduce((s, g) => s + g.gain * g.weight, 0) / totalPassWeight
-            : 0;
-          const dpsGain = totalPassWeight > 0 ? weightedPassGain / totalPassWeight : 0;
-          const gainLabel = passGains.length
-            ? passGains.map(g => `${g.stat} +${g.gain.toFixed(2)}%`).join(' or ')
-            : '';
-
-          const fishLineLabels = trashOrUnsetLines.map(l => `Line ${l.idx + 1}`).join(', ');
-          steps.push(`Change Effects on ${fishLineLabels} — ${rocksPerRoll(postLocked)} rocks/roll`);
-          steps.push(`P(${passStatLabel}) per line: ${(passFrac * 100).toFixed(1)}%`);
-          steps.push(`Expected ~${passRocks} rocks for a passable line`);
-          const toLock = goodLines.filter(l => !l.locked);
-          return {
-            label: `${goodLines.length} good lines at target — roll for passable`,
-            action: 'Lock ' + goodLines.length + ' + roll for passable',
-            simpleSteps: [
-              toLock.length
-                ? `Lock ${toLock.map(l => `${l.stat} (Line ${l.idx + 1})`).join(' & ')}`
-                : 'Keep good lines locked',
-              `Change Effects ${fishLineLabels} until ${passStatLabel} rolls`,
-            ],
-            steps, cls: 'v-ok', rocks: passRocks, gain: gainLabel, dpsGain,
-          };
-        }
-      }
-
-      // ── Locked trash/sac lines blocking progress ──────────────
-      // If there are no fishable (unlocked) lines but there ARE locked trash/sac lines,
-      // the user locked a bad line unnecessarily. Tell them to unlock it.
-      const lockedSacLines = ann.filter(l => l.isSac && l.stat && l.locked);
-      if (lockedSacLines.length > 0) {
-        const steps2 = [];
-        steps2.push(`Trash/non-ideal line(s) are locked — unlock to continue improving:`);
-        lockedSacLines.forEach(l => steps2.push(`  → Unlock ${l.stat} on Line ${l.idx + 1} (${l.cls || 'trash'})`));
-        steps2.push(`Keep good lines locked, then Change Effects the unlocked trash line(s)`);
-        const trashStatNames = lockedSacLines.map(l => l.stat);
-        // Estimate rocks after unlocking: good lines stay locked, trash unlocked
-        const postUnlockLocked = goodLines.filter(l => l.locked).length;
-        const gfAfter = goodFrac(goodLines.map(l => l.stat));
-        const flAfter = lockedSacLines.map(l => ({ appear: l.appear }));
-        const rocksAfter = gfAfter > 0 ? estChangeEffectsRocks(flAfter, gfAfter, postUnlockLocked) : 999;
-        // Determine what to roll for (3rd ideal or passable)
-        const targetLabel = gfThird > 0
-          ? statsOrLabel(goodPrioNames)
-          : statsOrLabel(nikke.priorities.filter(p => p.tier === 'Passable').map(p => p.line).filter(ln => !usedStats.has(ln) && !usedStats.has(normStat(ln))));
-        return {
-          label: `${goodLines.length} good lines at target — unlock trash to reroll`,
-          action: `Unlock Line ${lockedSacLines[0].idx + 1} + roll for better`,
-          simpleSteps: [
-            `Unlock ${lockedSacLines.map(l => `${l.stat} (Line ${l.idx + 1})`).join(' & ')} — it's ${lockedSacLines[0].cls || 'trash'}, no reason to keep it`,
-            `Keep good lines locked`,
-            `Change Effects until ${targetLabel || 'a better stat'} rolls`,
-          ],
-          steps: steps2, cls: 'v-ok', rocks: rocksAfter,
-        };
-      }
-
-      if (!steps.length) steps.push('This piece is complete — no action needed.');
-      return { label: `Keep — ${goodLines.length} good lines at target`, action: `Keep · ${goodLines.length} good lines`, steps, cls: 'v-keep', rocks: 0 };
+  if (!priorities.size) return fresh ? null : keep('No active Essential or Ideal target for this piece.');
+  const seen = new Set();
+  if (lines.some(l => {
+    if (!l.stat) return false;
+    if (!Object.hasOwn(STAT_BASE_CHANCE, l.stat) || !l.exactTier || seen.has(l.stat)) return true;
+    seen.add(l.stat);
+    return false;
+  })) {
+    return keep('Check the imported stat names and exact displayed values before rerolling.');
+  }
+  const counts = new Map();
+  for (const [piece, gear] of Object.entries(nikke.gear)) {
+    for (const l of (piece === String(slot) ? lines : readLines(gear?.lines))) {
+      if (!l.stat) continue;
+      if (!counts.has(l.stat)) counts.set(l.stat, []);
+      counts.get(l.stat).push(l.tier || 0);
     }
   }
-
-  // ── CASE 2: At least 1 good line exists ──────────────────
-  if (goodLines.length >= 1) {
-    const lockNow = goodLines
-      .filter(l => !l.locked && (l.atTarget || (l.tier && l.tier >= 12)))
-      .sort((a, b) => b.idx - a.idx);
-
-    const lockedAfter = lockedCount + lockNow.length;
-    const lockSteps = lockNow.map(l =>
-      `Lock ${lineName(l)}` +
-      (l.tier >= 12 && !l.atTarget
-        ? ` — T${l.tier} is rare, protect before resetting`
-        : ` — at target T${l.targetTier} ✓`)
-    );
-
-    const toReset = goodBelowTgt.filter(l => !l.locked && !(l.tier && l.tier >= 12));
-    const sacUnlocked = ann.filter(l => l.isSac && !l.locked);
-
-    // ── Sub-case 2x: Good lines below target but ALL locked ─────
-    // The user locked a line that still needs value improvement. Tell them to unlock it.
-    // We also need to lock other good-at-target lines that aren't locked yet to protect them.
-    const lockedBelowTgt = goodBelowTgt.filter(l => l.locked);
-    if (toReset.length === 0 && lockedBelowTgt.length > 0) {
-      // Good lines are below target but locked — user needs to unlock them to reset
-      const goodAtTgt = goodLines.filter(l => l.atTarget);
-      // Find good-at-target lines that need to be locked to protect during reset
-      const needLock = goodAtTgt.filter(l => !l.locked);
-      // Lines that are already locked and at target — keep them locked
-      const alreadyLockedAtTgt = goodAtTgt.filter(l => l.locked);
-      // Trash/passable lines that are currently unlocked (potential fishing targets after reset)
-      const sacAfterReset = ann.filter(l => l.isSac && !l.locked && !lockedBelowTgt.some(bl => bl.idx === l.idx));
-
-      const steps = [];
-      // Step: unlock below-target lines
-      steps.push(`${lockedBelowTgt.length === 1 ? 'Line' : 'Lines'} below target but locked — unlock to continue improving:`);
-      lockedBelowTgt.forEach(l => steps.push(`  → Unlock ${l.stat} on Line ${l.idx + 1}: T${l.tier || '?'} at ${l.val}%, needs T${l.targetTier}+`));
-      // Step: lock good-at-target lines that aren't locked yet
-      if (needLock.length > 0) {
-        steps.push(`Lock good lines to protect during reset:`);
-        needLock.forEach(l => steps.push(`  → Lock ${l.stat} on Line ${l.idx + 1} (T${l.tier}) — at target T${l.targetTier} ✓`));
-      }
-      if (alreadyLockedAtTgt.length > 0) {
-        steps.push(`Keep locked: ${alreadyLockedAtTgt.map(l => `${l.stat} (Line ${l.idx + 1}, T${l.tier})`).join(', ')}`);
-      }
-      steps.push(`Then Reset Attributes until the unlocked line(s) hit target tier`);
-
-      // Calculate rock cost: after unlocking below-target and locking good-at-target,
-      // total locked = (already locked at target) + (newly locked at target)
-      const effectiveLockedCount = alreadyLockedAtTgt.length + needLock.length;
-      const tProb = probHitTargetTier(lockedBelowTgt[0].targetTier);
-      const resetRocks = estResetAttributesRocks(lockedBelowTgt.length, effectiveLockedCount, tProb);
-
-      // After reset succeeds, consider fishing for additional good lines if < 2 good total
-      let fishRocks = 0;
-      if (goodLines.length < 2) {
-        const postResetLocked = effectiveLockedCount + lockedBelowTgt.length;
-        const gf = goodFrac([...goodAtTgt.map(l => l.stat), ...lockedBelowTgt.map(l => l.stat)]);
-        const fl = sacAfterReset.map(l => ({ appear: l.appear }));
-        fishRocks = estChangeEffectsRocks(fl, gf, postResetLocked);
-        if (fl.length && fishRocks < 999) {
-          steps.push(`Then Change Effects for a 2nd good line — ~${fishRocks} rocks`);
-        }
-      }
-
-      const unlockNames = lockedBelowTgt.map(l => l.stat);
-      const lockPrefix = needLock.length === 0
-        ? ''
-        : needLock.length === 1
-          ? `Lock ${needLock[0].idx + 1} + `
-          : `Lock ${needLock.length} + `;
-      const actionTitle = `Unlock Line ${lockedBelowTgt[0].idx + 1} + ${lockPrefix}Reset to fix ${statsOrLabel(unlockNames)}`;
-
-      return {
-        label: `${goodLines.length} good lines — unlock ${statsOrLabel(unlockNames)} to fix value`,
-        action: actionTitle,
-        simpleSteps: [
-          `Unlock ${lockedBelowTgt.map(l => `${l.stat} (Line ${l.idx + 1})`).join(' & ')} — value is below target`,
-          ...(needLock.length ? [`Lock ${needLock.map(l => `${l.stat} (Line ${l.idx + 1})`).join(' & ')} — protect during reset`] : []),
-          ...(alreadyLockedAtTgt.length ? [`Keep ${alreadyLockedAtTgt.map(l => `${l.stat} (Line ${l.idx + 1})`).join(' & ')} locked`] : []),
-          `Reset Attributes until ${statsOrLabel(unlockNames)} reaches T${lockedBelowTgt[0].targetTier}+`,
-          ...(fishRocks > 0 && fishRocks < 999 ? [`Then Change Effects for a 2nd ${statsOrLabel(goodPrioNames)} line`] : []),
-        ],
-        steps, cls: 'v-ok', rocks: resetRocks + fishRocks,
-      };
-    }
-
-    // ── Sub-case 2a: Good lines exist but values below target ──
-    if (toReset.length > 0) {
-      const optASteps = [...lockSteps];
-      optASteps.push(`Reset Attributes — ${rocksPerRoll(lockedAfter)} rock${rocksPerRoll(lockedAfter) > 1 ? 's' : ''}/roll`);
-      toReset.forEach(l => optASteps.push(
-        `  → ${l.stat} on Line ${l.idx + 1}: needs T${l.targetTier}+ (currently T${l.tier || '?'} at ${l.val}%)`
-      ));
-      optASteps.push(`Lock each line immediately once it hits T${toReset[0].targetTier}+`);
-      const tProb    = probHitTargetTier(toReset[0].targetTier);
-      const resetRocks = estResetAttributesRocks(toReset.length, lockedAfter, tProb);
-      let fishRocksA = 0;
-      if (goodLines.length < 2) {
-        const postResetLocked = lockedAfter + toReset.length;
-        const gf = goodFrac([...lockNow.map(l => l.stat), ...toReset.map(l => l.stat)]);
-        const fl = sacUnlocked.map(l => ({ appear: l.appear }));
-        fishRocksA = estChangeEffectsRocks(fl, gf, postResetLocked);
-        if (fl.length) optASteps.push(`Then Change Effects for a 2nd good line — ~${fishRocksA} rocks`);
-      }
-
-      // Only offer Option B if there are actual trash/passable lines to sacrifice.
-      // If the only "sacrificeable" lines are good lines below target, Option B is a trap —
-      // you'd be giving up good stats for a random chance at the same or worse.
-      const hasTrueTrashToSacrifice = sacUnlocked.length > 0;
-
-      const optBSteps = [...lockSteps];
-      const sacrificing = [...sacUnlocked, ...toReset]
-        .filter((l, i, a) => a.findIndex(x => x.idx === l.idx) === i);
-      const gfB = goodFrac(lockNow.map(l => l.stat));
-      const fishRocksB = estChangeEffectsRocks(sacrificing.map(l => ({ appear: l.appear })), gfB, lockedAfter);
-      optBSteps.push(`Change Effects on ${sacrificing.length} unlocked line(s) — ${rocksPerRoll(lockedAfter)} rock${rocksPerRoll(lockedAfter) > 1 ? 's' : ''}/roll`);
-      toReset.forEach(l => optBSteps.push(`  ⚠ Sacrificing ${l.stat} T${l.tier || '?'} on Line ${l.idx + 1}`));
-      optBSteps.push(`Priority: Line 3 (30%) → Line 2 (50%) → Line 1 (100%) last`);
-      optBSteps.push(`P(${goodStatNames}) per line: ${(gfB * 100).toFixed(1)}% — then random tier (avg value shown in gain)`);
-      optBSteps.push(`Expected ~${fishRocksB} rocks`);
-
-      const gainADetails = toReset.map(l => {
-        const g = resetGain(l.stat, l.val, l.targetTier);
-        return { stat: l.stat, gain: g };
-      }).filter(x => x.gain > 0);
-      const gainALabel = gainADetails.length
-        ? gainADetails.map(x => `${x.stat} +${x.gain.toFixed(2)}%`).join(', ')
-        : 'no effective gain';
-      const poolB = remainingStatPool(new Set([...lockNow.map(l => l.stat), ...ann.filter(l => l.locked && l.stat).map(l => l.stat)]));
-      const ceGainB = changeEffectsGain(nikke, poolB, lines, sacrificing);
-      let gainBLabel = 'no effective gain';
-      if (ceGainB.netDps > 0 || ceGainB.net > 0) {
-        // Show per-stat expected gains for clarity
-        const perStat = (ceGainB.gains || [])
-          .filter(g => g.gain > 0)
-          .map(g => `${g.stat} +${g.gain.toFixed(2)}%`);
-        const lossNote = ceGainB.loss > 0 ? `, −${ceGainB.loss.toFixed(2)}% sacrificed` : '';
-        if (perStat.length) {
-          gainBLabel = perStat.join(' or ') + lossNote;
-        } else {
-          gainBLabel = `net +${ceGainB.net.toFixed(2)}%${lossNote}`;
-        }
-      } else if (ceGainB.gain > 0) {
-        gainBLabel = `${ceGainB.stat} +${ceGainB.gain.toFixed(2)}% gain, −${ceGainB.loss.toFixed(2)}% loss`;
-      }
-
-      const gainAWeighted = gainADetails.reduce((s, x) => {
-        let w = getStatDmgWeight(x.stat, nikke.name, nikke);
-        if (x.stat === 'Max Ammo') {
-          const otherAmmo = countAmmoLines(nikke) - 1;
-          const diminish = getAmmoDiminish();
-          const mult = otherAmmo < diminish.length ? diminish[Math.max(0, otherAmmo)] : diminish[diminish.length - 1];
-          const weapon = nikke.weapon || 'AR';
-          const baseW = (state.customWeights && state.customWeights.weapon && state.customWeights.weapon[weapon] && state.customWeights.weapon[weapon]['Max Ammo'] !== undefined)
-            ? state.customWeights.weapon[weapon]['Max Ammo']
-            : (STAT_DMG_WEIGHT_WEAPON[weapon] && STAT_DMG_WEIGHT_WEAPON[weapon]['Max Ammo'] !== undefined ? STAT_DMG_WEIGHT_WEAPON[weapon]['Max Ammo'] : STAT_DMG_WEIGHT_BASE['Max Ammo']);
-          w = baseW * mult;
-        }
-        return s + x.gain * w;
-      }, 0);
-      const gainBDps = ceGainB.netDps > 0 ? ceGainB.netDps : 0;
-      const effA = (resetRocks + fishRocksA) > 0 ? gainAWeighted / (resetRocks + fishRocksA) : 0;
-      const effB = fishRocksB > 0 ? gainBDps / fishRocksB : 0;
-      // Never recommend Option B if we'd only be sacrificing good lines (no trash to give up)
-      const recommendA = !hasTrueTrashToSacrifice || effA >= effB;
-
-      // Plain-English steps for the simplified view (math stays in `steps`, shown under "Show odds")
-      const ordinal = n => (n <= 1 ? 'another' : n === 2 ? 'a 2nd' : n === 3 ? 'a 3rd' : `a ${n}th`);
-      // Good lines that survive Option B (the below-target ones get sacrificed)
-      const keptGoodB = goodLines.length - toReset.length;
-      const lockLabel = lockNow.length
-        ? `Lock ${lockNow.map(l => `${l.stat} (Line ${l.idx + 1})`).join(' & ')}`
-        : null;
-      // When the first step is a lock, fold it into the title (matches "Lock line N + …")
-      const lockPrefix = lockNow.length === 0
-        ? ''
-        : lockNow.length === 1
-          ? `Lock line ${lockNow[0].idx + 1} + `
-          : `Lock ${lockNow.length} + `;
-      const resetActionTitle = `${lockPrefix}Reset to fix ${statsOrLabel(toReset.map(l => l.stat))}`;
-      const sacrificeActionTitle = `${lockPrefix}Sacrifice & reroll`;
-      const simpleA = [
-        ...(lockLabel ? [lockLabel] : []),
-        toReset.length === 1
-          ? `Reset Attributes until ${toReset[0].stat} reaches T${toReset[0].targetTier}+ (now T${toReset[0].tier || '?'}, ${toReset[0].val}%)`
-          : `Reset Attributes until each below-target line reaches its target tier`,
-        ...(goodLines.length < 2 && fishRocksA > 0
-          ? [`Then Change Effects for a 2nd ${statsOrLabel(goodPrioNames)} line`]
-          : []),
-      ];
-      const simpleB = [
-        ...(lockLabel ? [lockLabel] : []),
-        `Change Effects the trash/passable lines until ${ordinal(keptGoodB + 1)} ${statsOrLabel(goodPrioNames)} line rolls`,
-        ...toReset.map(l => `⚠ gives up ${l.stat} T${l.tier || '?'}`),
-      ];
-      const containerAction = `Fix ${statsOrLabel(toReset.map(l => l.stat))} value${toReset.length > 1 ? 's' : ''} or reroll`;
-
-      // Only show Option A when Option B is pointless: no trash to sacrifice, or B is
-      // impossible (999 sentinel = no new good stat can appear, e.g. both good stats already present).
-      if (!hasTrueTrashToSacrifice || fishRocksB >= 999) {
-        return {
-          label: goodLines.length >= 2
-            ? `${goodLines.length} good lines — value(s) below target`
-            : `1 good line — fix value or roll for better`,
-          action: resetActionTitle,
-          cls: 'v-ok',
-          options: [
-            { title: 'Option A — Reset Attributes to fix value(s)', action: resetActionTitle, simpleSteps: simpleA, steps: optASteps, rocks: resetRocks + fishRocksA, recommended: true, gain: gainALabel, dpsGain: gainAWeighted },
-          ],
-        };
-      }
-
-      return {
-        label: goodLines.length >= 2
-          ? `${goodLines.length} good lines — value(s) below target`
-          : `1 good line — fix value or roll for better`,
-        action: containerAction,
-        cls: 'v-ok',
-        options: [
-          { title: 'Option A — Reset Attributes to fix value(s)', action: resetActionTitle,     simpleSteps: simpleA, steps: optASteps, rocks: resetRocks + fishRocksA, recommended: recommendA, gain: gainALabel, dpsGain: gainAWeighted },
-          { title: 'Option B — Sacrifice & Change Effects',        action: sacrificeActionTitle, simpleSteps: simpleB, steps: optBSteps, rocks: fishRocksB,             recommended: !recommendA, gain: gainBLabel, dpsGain: gainBDps },
-        ],
-      };
-    }
-
-    // ── Sub-case 2b: 1 good line at target, need a second ──
-    if (goodLines.length < 2) {
-      const steps = [...lockSteps];
-      const fishLines = sacUnlocked
-        .filter(l => !lockNow.find(lk => lk.idx === l.idx))
-        .map(l => ({ appear: l.appear }));
-      const gf = goodFrac(lockNow.map(l => l.stat));
-      steps.push(`Change Effects on ${fishLines.length} unlocked line(s) — ${rocksPerRoll(lockedAfter)} rock${rocksPerRoll(lockedAfter) > 1 ? 's' : ''}/roll`);
-      steps.push(`All passable/trash/empty lines are sacrificeable`);
-      steps.push(`Priority: Line 3 (30%) → Line 2 (50%) → Line 1 (100%) last`);
-      steps.push(`P(${goodStatNames}) per line: ${(gf * 100).toFixed(1)}% — then random tier (avg value shown in gain)`);
-      const fishRocks = estChangeEffectsRocks(fishLines, gf, lockedAfter);
-      steps.push(`Expected ~${fishRocks} rocks`);
-      const poolCE = remainingStatPool(new Set([...usedStats, ...lockNow.map(l => l.stat)]));
-      const sacForGain = sacUnlocked.filter(l => !lockNow.find(lk => lk.idx === l.idx));
-      const ceGain = changeEffectsGain(nikke, poolCE, lines, sacForGain);
-      let ceGainLabel = 'no effective gain';
-      if (ceGain.net > 0 || ceGain.netDps > 0) {
-        const perStat = (ceGain.gains || [])
-          .filter(g => g.gain > 0)
-          .map(g => `${g.stat} +${g.gain.toFixed(2)}%`);
-        const lossNote = ceGain.loss > 0 ? `, −${ceGain.loss.toFixed(2)}% sacrificed` : '';
-        ceGainLabel = perStat.length ? perStat.join(' or ') + lossNote : `net +${ceGain.net.toFixed(2)}%`;
-      } else if (ceGain.gain > 0) {
-        ceGainLabel = `${ceGain.stat} +${ceGain.gain.toFixed(2)}%`;
-      }
-      const existingGoodStats = new Set(goodLines.map(l => l.stat));
-      const missingGoodStats = nikke.priorities
-        .filter(p => (p.tier === 'Essential' || p.tier === 'Ideal') && !existingGoodStats.has(p.line) && !usedStats.has(p.line))
-        .map(p => p.line);
-      const targetStatLabel = missingGoodStats.length ? missingGoodStats.join('/') : goodStatNames;
-      const targetStatOr = statsOrLabel(missingGoodStats.length ? missingGoodStats : goodPrioNames);
-      const ceGainDps = ceGain.netDps > 0 ? ceGain.netDps : (ceGain.net > 0 ? ceGain.net : 0);
-      const lockLine = lockNow[0] || goodLines[0];
-      const otherCount = fishLines.length;
-      const otherPhrase = otherCount === 0
-        ? 'the remaining lines'
-        : `the other ${otherCount === 1 ? 'line' : otherCount === 2 ? 'two lines' : `${otherCount} lines`}`;
-      return {
-        label: `1 good line — roll for ${targetStatLabel}`,
-        action: lockLine ? `Lock line ${lockLine.idx + 1} + Change Effects` : 'Change Effects',
-        simpleSteps: [
-          ...(lockNow.length ? [`Lock ${lockLine.stat} (Line ${lockLine.idx + 1})`] : []),
-          `Change Effects ${otherPhrase} until a 2nd ${targetStatOr} line rolls`,
-        ],
-        steps, cls: 'v-ok', rocks: fishRocks, gain: ceGainLabel, dpsGain: ceGainDps,
-      };
-    }
-
-    // ── Catch-all: good lines exist but no actionable sub-case matched ──
-    // This can happen if all good lines are locked at target with no fishable lines.
-    // Never fall through to CASE 3 "Reroll freely" when good lines exist.
-    return {
-      label: `Keep — ${goodLines.length} good line${goodLines.length > 1 ? 's' : ''}`,
-      action: `Keep · ${goodLines.length} good line${goodLines.length > 1 ? 's' : ''}`,
-      simpleSteps: ['This gear has good lines — no further action needed.'],
-      steps: ['No further rolling needed — good lines are locked and at acceptable values.'],
-      cls: 'v-keep', rocks: 0,
-    };
+  const stored = lines.filter(l => l.locked).map(l => l.idx);
+  const protectedLines = lines.filter(l => priorities.has(l.stat));
+  const inPiece = new Set(lines.map(l => l.stat));
+  const missing = [...priorities.values()].filter(p => (counts.get(p.stat)?.length || 0) < p.count && !inPiece.has(p.stat));
+  const resetGoals = protectedLines.flatMap(l => {
+    const p = priorities.get(l.stat);
+    // Match the build panel's aggregate value target using the best N copies.
+    // A higher roll can make up for one lower roll on a different piece.
+    const present = counts.get(l.stat) || [];
+    const table = TIER_TABLE[l.stat];
+    const best = [...present].sort((a,b) => b-a).slice(0,p.count);
+    const total = best.reduce((sum,t) => sum + (table[t-1] || 0),0);
+    const met = best.length >= p.count && total + 1e-8 >= p.count * table[p.minTier-1];
+    return l.tier < p.minTier && !met ? [{...p, slot:l.idx}] : [];
+  });
+  const percent = p => (p * 100).toFixed(p >= .1 ? 1 : 2).replace(/\.0+$/, '') + '%';
+  if (fresh) {
+    if (!missing.length) return keep('Active build targets are already covered; no Overload spend recommended here.');
+    const goals = missing.map(g => ({...g,minTier:1}));
+    const odds = olOfferOdds(lines, [], 'initial', [], goals);
+    const label = statsOrLabel(goals.map(g => g.stat));
+    const simpleSteps = ['Overload once (1 Custom Module). Generated lines start at T11.', 'Check the result before committing more modules.'];
+    return {label:'First Overload', action:'Start rolling', cls:'v-ok', rocks:1, gain:'', dpsGain:0,
+      probability:odds, modulesPerAttempt:1, firstLockModules:0,
+      simpleSteps:[...simpleSteps, `${percent(odds)} to roll ${label} at T11 on this first Overload.`],
+      steps:[...simpleSteps, `${percent(odds)} to roll ${label} at T11 on this first Overload.`]};
   }
-
-  // ── CASE 3: No good lines at all ─────────────────────────
-  const pool = remainingStatPool(usedStats);
-  const gf   = goodStatFraction(pool, nikke);
-  const fl   = ann.map(l => ({ appear: l.appear }));
-  const fishRocks = estChangeEffectsRocks(fl, gf, lockedCount);
-  const sacStats  = ann.filter(l => l.stat).map(l => l.stat);
-  const ceGain3 = changeEffectsGain(nikke, pool, lines);
-  let ceGain3Label = 'no effective gain';
-  if (ceGain3.gain > 0) {
-    const perStat = (ceGain3.gains || [])
-      .filter(g => g.gain > 0)
-      .map(g => `${g.stat} +${g.gain.toFixed(2)}%`);
-    ceGain3Label = perStat.length ? perStat.join(' or ') : `${ceGain3.stat} +${ceGain3.gain.toFixed(2)}%`;
+  function makePlan(action, lockSlots, goals) {
+    const lockSet = new Set(lockSlots);
+    const aimReset = action === 'reset';
+    if (lockSlots.length > 2) return null;
+    const required = protectedLines.filter(l => !lockSet.has(l.idx))
+      .map(l => ({slot:l.idx, stat:l.stat, minTier:l.tier}));
+    const feasible = goals.filter(g => aimReset ? !lockSet.has(g.slot) : !inPiece.has(g.stat))
+      .map(g => aimReset ? g : {...g,minTier:1});
+    if (!feasible.length) return null;
+    const odds = olOfferOdds(lines, lockSlots, action, required, feasible);
+    if (odds <= 0) return null;
+    const existing = stored.filter(i => lockSet.has(i)).length;
+    const fees = [2,3].slice(existing,lockSlots.length).reduce((a,b) => a+b,0);
+    const per = rocksPerRoll(lockSlots.length);
+    const mean = fees + per / odds;
+    const add = lockSlots.filter(i => !stored.includes(i));
+    const remove = stored.filter(i => !lockSet.has(i));
+    const lineList = indices => indices.map(i => `line ${i + 1} (${lines[i].stat})`).join(' and ');
+    const target = aimReset
+      ? feasible.map(g => `${g.stat} on line ${g.slot + 1} at T${g.minTier}+`).join(' or ')
+      : statsOrLabel(feasible.map(g => g.stat));
+    const unprotected = aimReset ? [] : lines.filter(l => l.stat && !lockSet.has(l.idx) && !priorities.has(l.stat));
+    const simpleSteps = [
+      ...(remove.length ? [`Unlock ${lineList(remove)}.`] : []),
+      ...(add.length ? [`Lock ${lineList(add)} (${fees} extra modules on the first roll).`] : []),
+      aimReset ? `Reset Attributes. Accept only if you hit ${target}.`
+        : `Change Effects. Accept only if ${target} appears on an unlocked line (any tier).`,
+      ...(unprotected.length ? [`The offer can replace ${lineList(unprotected.map(l => l.idx))}.`] : []),
+      ...(required.length ? [`Also keep ${required.map(g => `line ${g.slot + 1} ${g.stat} at T${g.minTier}+`).join(' and ')}; otherwise reject the whole offer.`]
+        : ['Reject any offer that misses the target.']),
+      `${percent(odds)} per attempt · ${per} modules per attempt${fees ? ` + ${fees} for new locks on the first roll` : ''}.`,
+    ];
+    const prefix = [...(remove.length ? ['Unlock'] : []), ...(add.length ? [`Lock ${add.length}`] : [])].join(' + ');
+    const title = (prefix ? prefix + ' + ' : '') + (aimReset ? 'Reset Attributes' : 'Change Effects');
+    const steps = [...simpleSteps,
+      `Expected ${mean.toFixed(1)} modules under this keep/reject rule; not a guarantee.`,
+      'Recheck the recommendation after accepting an offer. No DPS gain is assumed.'];
+    return {title, action:title, simpleSteps, steps, rocks:Math.round(mean), gain:'', dpsGain:0,
+      recommended:false, probability:odds, expectedModules:mean, modulesPerAttempt:per, firstLockModules:fees,
+      targetStats:feasible.map(g => g.stat), targetRank:Math.max(...feasible.map(g => g.rank)),
+      lockSlots:[...lockSlots], actionType:action};
   }
-  return {
-    label: 'No Essential/Ideal lines — Change Effects freely',
-    action: 'Reroll freely',
-    simpleSteps: [
-      `Change Effects any line until an ${statsOrLabel(goodPrioNames)} line rolls — no locks needed`,
-    ],
-    steps: [
-      `No locks needed — ${rocksPerRoll(lockedCount)} rock/roll`,
-      `Priority: Line 3 (30%) → Line 2 (50%) → Line 1 (100%) last`,
-      `P(${goodStatNames}) per line: ${(gf * 100).toFixed(1)}% — then random tier (avg value shown in gain)`,
-      `Expected ~${fishRocks} rocks to land a first good stat`,
-      ...(sacStats.length ? [`Current lines (${sacStats.join(', ')}) — all sacrificeable`] : []),
-    ],
-    cls: 'v-reroll',
-    rocks: fishRocks,
-    gain: ceGain3Label,
-    dpsGain: ceGain3.netDps > 0 ? ceGain3.netDps : (ceGain3.gain > 0 ? ceGain3.gain : 0),
-  };
+  // Keep deliberate existing locks except when a locked below-target effect
+  // would otherwise have no reset route. Compare new locks with rejection-only protection.
+  const candidates = [];
+  for (const [action, goals] of [['change',missing],['reset',resetGoals]]) {
+    if (!goals.length) continue;
+    const pick = new Set([...stored, ...protectedLines.map(l => l.idx)]);
+    const indices = [...pick].sort();
+    const bestByGoal = new Map();
+    for (let m=0; m < 1 << indices.length; m++) {
+      const locks = indices.filter((_, j) => m & (1 << j));
+      if (stored.some(i => !locks.includes(i) && (action !== 'reset' || !goals.some(g => g.slot === i)))) continue;
+      // Quote Essential progress separately so a much easier Ideal roll cannot
+      // be mislabeled as the cheap route to an Essential target.
+      for (const rank of [...new Set(goals.map(g => g.rank))]) {
+        const plan = makePlan(action, locks, goals.filter(g => g.rank === rank));
+        if (!plan) continue;
+        const old = bestByGoal.get(rank);
+        if (!old || plan.expectedModules < old.expectedModules) bestByGoal.set(rank,plan);
+      }
+    }
+    candidates.push(...bestByGoal.values());
+  }
+  if (!candidates.length) return keep(missing.length || resetGoals.length
+    ? 'No feasible upgrade here with the current protections. Try a different piece first.'
+    : 'No additional active build target can be improved on this piece.');
+  candidates.sort((a,b) => b.targetRank - a.targetRank || a.expectedModules - b.expectedModules);
+  const first = candidates[0];
+  first.recommended = true;
+  const cls = protectedLines.length ? 'v-ok' : 'v-reroll';
+  const label = first.actionType === 'reset' ? 'Improve an existing priority line' : 'Add a missing build priority';
+  return candidates.length === 1 ? {...first,label,cls} : {...first,label,cls,options:candidates};
 }
