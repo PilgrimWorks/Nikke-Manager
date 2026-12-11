@@ -491,13 +491,31 @@ function getVerdict(nikke, slot) {
     return l.tier < p.minTier && !met ? [{...p, slot:l.idx}] : [];
   });
   const percent = p => (p * 100).toFixed(p >= .1 ? 1 : 2).replace(/\.0+$/, '') + '%';
+  // DPS-weighted value gained if the plan succeeds. Feeds the Dmg / Eff columns.
+  // Change Effects: new line at any tier. Reset: expected value at/above the target tier minus the current value.
+  const dpsFor = (stat, gain) => Math.max(0, gain) * (getStatDmgWeight(stat, nikke.name, nikke) || 0.01);
+  const gainOf = (aimReset, goals) => {
+    const parts = goals.map(g => {
+      const cur = aimReset && lines[g.slot]?.tier ? TIER_TABLE[g.stat][lines[g.slot].tier - 1] : 0;
+      const value = Math.max(0, (aimReset ? expectedValAtTarget(g.stat, g.minTier) : expectedValAnyTier(g.stat)) - cur);
+      return {stat:g.stat, value, dps:dpsFor(g.stat, value)};
+    }).filter(g => g.value > 0);
+    return {
+      text: parts.map(g => `${g.stat} +${g.value.toFixed(2)}%`).join(' or '),
+      dps: parts.length ? parts.reduce((a, g) => a + g.dps, 0) / parts.length : 0,
+    };
+  };
   if (fresh) {
     if (!missing.length) return keep('Active build targets are already covered; no Overload spend recommended here.');
     const goals = missing.map(g => ({...g,minTier:1}));
     const odds = olOfferOdds(lines, [], 'initial', [], goals);
     const label = statsOrLabel(goals.map(g => g.stat));
     const simpleSteps = ['Overload once (1 Custom Module). Generated lines start at T11.', 'Check the result before committing more modules.'];
-    return {label:'First Overload', action:'Start rolling', cls:'v-ok', rocks:1, gain:'', dpsGain:0,
+    // Every generated line starts at T11; scale by the odds because this is a single attempt.
+    const first = goals.map(g => ({stat:g.stat, value:TIER_TABLE[g.stat][10]}));
+    const best = first.reduce((m, g) => Math.max(m, dpsFor(g.stat, g.value)), 0);
+    return {label:'First Overload', action:'Start rolling', cls:'v-ok', rocks:1,
+      gain:first.map(g => `${g.stat} +${g.value.toFixed(2)}%`).join(' or '), dpsGain:best * odds,
       probability:odds, modulesPerAttempt:1, firstLockModules:0,
       simpleSteps:[...simpleSteps, `${percent(odds)} to roll ${label} at T11 on this first Overload.`],
       steps:[...simpleSteps, `${percent(odds)} to roll ${label} at T11 on this first Overload.`]};
@@ -536,10 +554,11 @@ function getVerdict(nikke, slot) {
     ];
     const prefix = [...(remove.length ? ['Unlock'] : []), ...(add.length ? [`Lock ${add.length}`] : [])].join(' + ');
     const title = (prefix ? prefix + ' + ' : '') + (aimReset ? 'Reset Attributes' : 'Change Effects');
+    const planGain = gainOf(aimReset, feasible);
     const steps = [...simpleSteps,
       `Expected ${mean.toFixed(1)} modules under this keep/reject rule; not a guarantee.`,
-      'Recheck the recommendation after accepting an offer. No DPS gain is assumed.'];
-    return {title, action:title, simpleSteps, steps, rocks:Math.round(mean), gain:'', dpsGain:0,
+      'Recheck the recommendation after accepting an offer. Gain shown is the average if the target lands.'];
+    return {title, action:title, simpleSteps, steps, rocks:Math.round(mean), gain:planGain.text, dpsGain:planGain.dps,
       recommended:false, probability:odds, expectedModules:mean, modulesPerAttempt:per, firstLockModules:fees,
       targetStats:feasible.map(g => g.stat), targetRank:Math.max(...feasible.map(g => g.rank)),
       lockSlots:[...lockSlots], actionType:action};
