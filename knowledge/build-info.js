@@ -7,5 +7,5 @@
 window.BUILD_INFO = {
   version: "1.0.0",
   commit:  "b528dd5",
-  date:    "2026-12-10 2"
+  date:    "2026-12-10 3"
 };

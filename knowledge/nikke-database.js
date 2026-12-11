@@ -8218,6 +8218,11 @@ const SOLO_RAID_BOSSES = [
     { season: 37, name: "Ultra", element: "Fire", weakness: "Water" },
     { season: 38, name: "Annihilio", element: "Water", weakness: "Wind" },
     { season: 39, name: "Island Eater", element: "Electric", weakness: "Iron" },
+    { season: 40, name: "Luxurious Spider", element: "Wind", weakness: "Fire" },
+    { season: 41, name: "Liberalio Body", element: "Fire", weakness: "Water" },
+    { season: 42, name: "Altruia", element: "Water", weakness: "Electric" },
+    { season: 43, name: "Goddess of Victory", element: "Wind", weakness: "Fire" },
+    { season: 44, name: "Nostalgia", element: "Iron", weakness: "Wind" },
 ];
 
 // All possible overload stats
