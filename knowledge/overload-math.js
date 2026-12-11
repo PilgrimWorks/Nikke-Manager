@@ -493,12 +493,21 @@ function getVerdict(nikke, slot) {
   const percent = p => (p * 100).toFixed(p >= .1 ? 1 : 2).replace(/\.0+$/, '') + '%';
   // DPS-weighted value gained if the plan succeeds. Feeds the Dmg / Eff columns.
   // Change Effects: new line at any tier. Reset: expected value at/above the target tier minus the current value.
-  const dpsFor = (stat, gain) => Math.max(0, gain) * (getStatDmgWeight(stat, nikke.name, nikke) || 0.01);
+  // A reset of an existing Max Ammo line must not count that line itself against the
+  // diminishing-returns multiplier, so only the other Max Ammo lines are counted.
+  const weightFor = (stat, replacing) => {
+    if (!(replacing && stat === 'Max Ammo')) return getStatDmgWeight(stat, nikke.name, nikke) || 0.01;
+    const base = getStatDmgWeight(stat, nikke.name, {weapon: nikke.weapon});
+    const mult = getAmmoDiminish();
+    const others = Math.max(0, countAmmoLines(nikke) - 1);
+    return (base * (others < mult.length ? mult[others] : mult[mult.length - 1])) || 0.01;
+  };
+  const dpsFor = (stat, gain, replacing = false) => Math.max(0, gain) * weightFor(stat, replacing);
   const gainOf = (aimReset, goals) => {
     const parts = goals.map(g => {
       const cur = aimReset && lines[g.slot]?.tier ? TIER_TABLE[g.stat][lines[g.slot].tier - 1] : 0;
       const value = Math.max(0, (aimReset ? expectedValAtTarget(g.stat, g.minTier) : expectedValAnyTier(g.stat)) - cur);
-      return {stat:g.stat, value, dps:dpsFor(g.stat, value)};
+      return {stat:g.stat, value, dps:dpsFor(g.stat, value, aimReset)};
     }).filter(g => g.value > 0);
     return {
       text: parts.map(g => `${g.stat} +${g.value.toFixed(2)}%`).join(' or '),
