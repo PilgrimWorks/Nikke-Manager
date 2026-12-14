@@ -6,6 +6,6 @@
 // ============================================================
 window.BUILD_INFO = {
   version: "1.0.0",
-  commit:  "Math update, ammo fixed?",
-  date:    "2026-12-14 1"
+  commit:  "Team dmg fixed",
+  date:    "2026-12-14 2"
 };

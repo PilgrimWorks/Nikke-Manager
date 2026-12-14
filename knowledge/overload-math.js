@@ -491,13 +491,14 @@ function olMakePlan(ctx, locks, stored, action, stats, budget) {
     else steps.push('Budget odds: '+olFormatPct(budgetOdds[10])+' within 10 · '+olFormatPct(budgetOdds[15])+' within 15 · '+olFormatPct(budgetOdds[30])+' within 30 modules.');
     if (keys) steps.push('If using temporary keys instead: '+keys+' keys for these new locks on this attempt only, plus '+per+' modules. Not included in the permanent-lock forecast.');
   }
-  steps.push('Whole-offer score: '+efficiency.toFixed(3)+' weighted points per module. This is a ranking estimate, not a raid DPS percentage.');
+  steps.push('Whole-offer score: '+efficiency.toFixed(3)+' weighted points per module. Damage uses your editable stat weights, so treat it as an estimate.');
   const evalSteps=[...steps,'Compare line counts and summed displayed values across the four pieces, each capped at its configured target. Recalculate after every accepted offer.'];
   return {
     title,action:title,actionType:action,rocks:Math.round(expected),
-    // The existing renderer treats these fields as real DPS and aggregates them
-    // across slots. Keep them neutral; expose the honest score separately.
-    gain:'',dpsGain:0,weightedGain:damage,weightedGainPerModule:efficiency,progressEfficiency,
+    // dpsGain is the weighted damage gain (stat % change x editable weight) if the offer is
+    // accepted, net of any line it overwrites. Teams Dmg/Eff and rankings read it.
+    // For First Overload it is already scaled by the odds of progressing.
+    gain:damage>0?'net +'+damage.toFixed(2)+'%':'',dpsGain:damage,weightedGain:damage,weightedGainPerModule:efficiency,progressEfficiency,
     conditionalWeightedGain:stats.damage,conditionalProgress:stats.progress,rankEfficiency,rankProgress,
     probability:stats.p,expectedModules:expected,modulesPerAttempt:per,firstLockModules:fees,
     firstAttemptModules:per+fees,temporaryKeysForOneAttempt:keys,
