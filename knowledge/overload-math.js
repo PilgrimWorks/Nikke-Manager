@@ -457,6 +457,12 @@ function olRulesForPlan(locks, stored) {
     per:rocksPerRoll(locks.length)};
 }
 
+// "line 1", "lines 1 and 2" (indices are zero-based, display is one-based).
+function olLineNumbers(indices) {
+  const n = indices.map(i => i + 1);
+  return (n.length === 1 ? 'line ' : 'lines ') + (n.length > 1 ? n.slice(0, -1).join(', ') + ' and ' : '') + n[n.length - 1];
+}
+
 function olMakePlan(ctx, locks, stored, action, stats, budget) {
   const initial=action==='initial';
   const {fees,keys,created,removed,per}=olRulesForPlan(locks,stored);
@@ -476,7 +482,7 @@ function olMakePlan(ctx, locks, stored, action, stats, budget) {
   const budgetOdds=Object.fromEntries([10,15,30].map(b=>[b,oddsAt(b)]));
   const list=i=>i.map(j=>'line '+(j+1)+' ('+ctx.lines[j].stat+')').join(' and ');
   const base=initial?'First Overload':action==='reset'?'Reroll Values':'Change Effects';
-  const title=[removed.length?'Unlock '+removed.length:'',created.length?'Lock '+created.length:'',base].filter(Boolean).join(' + ');
+  const title=[removed.length?'Unlock '+olLineNumbers(removed):'',created.length?'Lock '+olLineNumbers(created):'',base].filter(Boolean).join(' + ');
   const steps=[];
   if (removed.length) steps.push('Unlock '+list(removed)+'. Re-locking later would cost modules again.');
   if (created.length) steps.push('Add permanent locks to '+list(created)+'. '+fees+' extra modules are charged when you first roll.');
@@ -492,6 +498,15 @@ function olMakePlan(ctx, locks, stored, action, stats, budget) {
     if (keys) steps.push('If using temporary keys instead: '+keys+' keys for these new locks on this attempt only, plus '+per+' modules. Not included in the permanent-lock forecast.');
   }
   steps.push('Whole-offer score: '+efficiency.toFixed(3)+' weighted points per module. Damage uses your editable stat weights, so treat it as an estimate.');
+  // Short version shown by default; the full list above stays under "Show odds".
+  const short=[];
+  if (removed.length) short.push('Unlock '+olLineNumbers(removed)+'.');
+  if (created.length) short.push('Lock '+olLineNumbers(created)+(fees?' (+'+fees+' modules first roll).':'.'));
+  if (initial) short.push('Overload once (1 module). '+olFormatPct(stats.p)+' to progress on '+statsOrLabel(stats.stats)+'.');
+  else {
+    short.push(base+' for '+statsOrLabel(stats.stats)+'. Keep only if a target improves and nothing gets worse.');
+    short.push(olFormatPct(stats.p)+' per try · '+per+' modules per try · ~'+expected.toFixed(0)+' modules.');
+  }
   const evalSteps=[...steps,'Compare line counts and summed displayed values across the four pieces, each capped at its configured target. Recalculate after every accepted offer.'];
   return {
     title,action:title,actionType:action,rocks:Math.round(expected),
@@ -504,7 +519,7 @@ function olMakePlan(ctx, locks, stored, action, stats, budget) {
     firstAttemptModules:per+fees,temporaryKeysForOneAttempt:keys,
     lockSlots:locks.slice(),targetStats:stats.stats, targetRank:Math.max(...stats.stats.map(s=>ctx.goals.get(OL_POS.get(s)).rank)),
     budgetOdds,budgetProbability,budgetMeanSpent,
-    recommended:false,simpleSteps:steps,steps:evalSteps,
+    recommended:false,simpleSteps:short,steps:evalSteps,
   };
 }
 
